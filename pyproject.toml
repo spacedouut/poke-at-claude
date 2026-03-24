@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "poke-at-claude"
+version = "0.1.0"
+description = "MCP server that bridges Poke (by Interaction) with a Claude Code session via the Channels protocol"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.0",           # Python MCP SDK (low-level server + stdio transport)
+    "aiohttp>=3.9",       # Async HTTP server for the Poke webhook receiver
+    "poke",               # Poke Python SDK (send_message, send_webhook)
+    "python-dotenv>=1.0", # Load .env for local development
+]
+
+[project.scripts]
+poke-at-claude = "server:main_cli"
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]
