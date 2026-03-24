@@ -1,61 +1,65 @@
 """
-poke-at-claude — MCP channel server
+poke-at-claude — MCP server
 
 Bridges Poke (by Interaction) with a running Claude Code session using the
 Claude Code Channels protocol (research preview, Claude Code v2.1.80+).
 
-Architecture
-============
+Architecture — Poke as MCP client
+==================================
 
   Poke (iMessage / Telegram / SMS)
-      ↕  poke SDK  (send_message / send_webhook)
-  ┌──────────────────────────────────────────┐
-  │          poke-at-claude server           │
-  │                                          │
-  │  aiohttp (HTTP)          MCP (stdio)     │
-  │  POST /webhook  ──────►  notifications/  │
-  │  POST /permission ─────►  claude/channel │
-  │                  ◄──────  reply tool     │
-  └──────────────────────────────────────────┘
-      ↕  stdio MCP (claude/channel protocol)
-  Claude Code
+      ↕  HTTP MCP  (X-Poke-Callback-Token / X-Poke-Callback-Url)
+  ┌──────────────────────────────────────────────────┐
+  │             poke-at-claude (this server)          │
+  │                                                   │
+  │  FastMCP HTTP server                              │
+  │  • send_to_claude(message, chat_id)  ─────────►  │
+  │  • approve_tool(request_id, approved) ────────►  │
+  │                                 asyncio bridge    │
+  │  stdio MCP server (claude/channel protocol)       │
+  │  • reply tool    ◄────────────────────────────   │
+  └──────────────────────────────────────────────────┘
+      ↕  stdio
+  Claude Code  (v2.1.80+)
 
-Poke → Claude Code
-  1. Poke fires a webhook to POST /webhook on this server.
-  2. The server pushes a ``notifications/claude/channel`` notification over stdio.
-  3. Claude sees a <channel source="poke" ...> tag and acts on it.
+Message flow — Poke → Claude Code
+  1. Poke calls the send_to_claude tool on the FastMCP HTTP server.
+     The first yielded value ("sent, waiting…") is returned immediately
+     as the MCP tool result.
+  2. The server pushes a notifications/claude/channel notification over
+     stdio so Claude sees a <channel> tag.
+  3. Claude processes the message and calls the reply(chat_id, text) tool.
+  4. The server resolves the pending asyncio.Future; the async generator
+     yields Claude's reply, which is POSTed back to Poke via the
+     X-Poke-Callback-Url mechanism.
 
-Claude Code → Poke
-  1. Claude calls the ``reply(chat_id, text)`` MCP tool.
-  2. The server calls ``poke_client.send_message(text)``.
-
-Permission relay (optional)
-  1. When Claude wants to use a tool that needs approval, Claude Code sends a
-     ``notifications/claude/channel/permission_request`` notification.
-  2. This server forwards it to the Poke user via ``send_message``.
-  3. The user replies "yes <id>" or "no <id>" to POST /permission.
-  4. The server sends back ``notifications/claude/channel/permission``.
+Message flow — permission relay
+  1. When Claude wants to use a tool that requires approval, Claude Code
+     sends notifications/claude/channel/permission_request over stdio.
+  2. The server intercepts it (before the MCP SDK drops it as unknown)
+     and forwards it to Poke via send_message().
+  3. The Poke user calls approve_tool(request_id, approved) on the
+     FastMCP server; the server sends notifications/claude/channel/permission.
 
 Configuration (environment variables / .env)
   POKE_API_KEY               — Poke API key (pk_...)
-  POKE_MCP_PORT              — HTTP server port (default: 8080)
-  POKE_MCP_WEBHOOK_SECRET    — Shared secret validated via X-Poke-Secret header
-  POKE_MCP_CHANNEL_NAME      — MCP server name / channel source (default: poke)
+  POKE_MCP_PORT              — HTTP server port for the FastMCP endpoint (default: 8080)
+  POKE_MCP_CHANNEL_NAME      — MCP server name / channel source attribute (default: poke)
+  POKE_REPLY_TIMEOUT         — Seconds to wait for Claude's reply (default: 300)
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
-import re
 import sys
 from typing import Any
 
 import anyio
-from aiohttp import web
+import uvicorn
 from dotenv import load_dotenv
+from fastmcp import FastMCP
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.shared.session import SessionMessage
@@ -67,6 +71,7 @@ from mcp.types import (
     Tool,
 )
 from poke import Poke
+from poke.mcp import PokeCallbackMiddleware, with_callbacks
 
 load_dotenv()
 
@@ -77,40 +82,39 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-# ── Configuration ─────────────────────────────────────────────────────────────
+# ── Configuration ──────────────────────────────────────────────────────────────
 
-POKE_API_KEY    = os.getenv("POKE_API_KEY", "")
-POKE_MCP_PORT   = int(os.getenv("POKE_MCP_PORT", "8080"))
-WEBHOOK_SECRET  = os.getenv("POKE_MCP_WEBHOOK_SECRET", "")
-CHANNEL_NAME    = os.getenv("POKE_MCP_CHANNEL_NAME", "poke")
+POKE_API_KEY   = os.getenv("POKE_API_KEY", "")
+POKE_MCP_PORT  = int(os.getenv("POKE_MCP_PORT", "8080"))
+CHANNEL_NAME   = os.getenv("POKE_MCP_CHANNEL_NAME", "poke")
+REPLY_TIMEOUT  = int(os.getenv("POKE_REPLY_TIMEOUT", "300"))
 
-# Regex for free-form permission replies:  "yes abcde" / "no abcde"
-# The ID alphabet Claude Code uses is [a-km-z] (lowercase, skips 'l').
-_PERMISSION_RE = re.compile(r"^\s*(y(?:es)?|no?)\s+([a-km-z]{5})\s*$", re.IGNORECASE)
-
-# ── Poke client ───────────────────────────────────────────────────────────────
+# ── Poke client ────────────────────────────────────────────────────────────────
 
 poke_client: Poke | None = Poke(api_key=POKE_API_KEY) if POKE_API_KEY else None
 
 if not poke_client:
     log.warning(
-        "POKE_API_KEY is not set — replies will be logged but not delivered to Poke."
+        "POKE_API_KEY is not set — permission-request messages will be "
+        "logged but not delivered to Poke."
     )
 
-# ── Shared write-stream reference (set once the MCP session starts) ───────────
+# ── Shared bridge state ────────────────────────────────────────────────────────
 #
-# We store the write stream returned by stdio_server() so that HTTP handlers can
-# push notifications into Claude Code without needing a reference to the session
-# object (which is created inside Server.run() and not exposed externally).
+# _write_stream   — the MCP write stream to Claude Code; set once the stdio
+#                   server starts so that tool handlers can push notifications.
+# _pending_replies — maps chat_id → asyncio.Future that is resolved when Claude
+#                   calls the reply() tool, allowing send_to_claude() to yield
+#                   Claude's response back to Poke via the callback mechanism.
 
-_write_stream: Any = None   # MemoryObjectSendStream[SessionMessage]
+_write_stream: Any = None
+_pending_replies: dict[str, asyncio.Future[str]] = {}
 
 
-# ── Notification helpers ──────────────────────────────────────────────────────
+# ── Notification helpers ───────────────────────────────────────────────────────
 
 def _build_notification(method: str, params: dict[str, Any]) -> SessionMessage:
-    """Wrap a custom JSON-RPC notification in a SessionMessage."""
-    # types.Notification[dict, str] is the generic form that accepts any method.
+    """Wrap a custom JSON-RPC notification in a SessionMessage for the write stream."""
     notif = Notification[dict, str](method=method, params=params)
     jrpc = JSONRPCNotification(
         jsonrpc="2.0",
@@ -122,17 +126,17 @@ def _build_notification(method: str, params: dict[str, Any]) -> SessionMessage:
 async def send_channel_notification(content: str, meta: dict[str, str]) -> None:
     """Push a <channel> event into the active Claude Code session."""
     if _write_stream is None:
-        raise RuntimeError("MCP server is not connected — no active Claude Code session.")
+        raise RuntimeError("No active Claude Code session — is Claude Code running?")
     msg = _build_notification(
         "notifications/claude/channel",
         {"content": content, "meta": meta},
     )
     await _write_stream.send(msg)
-    log.debug("Sent channel notification: %s", content[:80])
+    log.debug("→ channel  %s", content[:80])
 
 
 async def send_permission_verdict(request_id: str, behavior: str) -> None:
-    """Send allow/deny for a Claude tool-use permission request."""
+    """Send allow/deny back to Claude Code for a tool-use permission request."""
     if _write_stream is None:
         log.warning("Cannot send permission verdict — no active MCP session.")
         return
@@ -141,47 +145,45 @@ async def send_permission_verdict(request_id: str, behavior: str) -> None:
         {"request_id": request_id, "behavior": behavior},
     )
     await _write_stream.send(msg)
-    log.info("Permission verdict sent: %s → %s", request_id, behavior)
+    log.info("→ permission  %s → %s", request_id, behavior)
 
 
-# ── Permission request proxy ──────────────────────────────────────────────────
+# ── Permission-request proxy stream ───────────────────────────────────────────
 #
-# The Python MCP SDK's ClientNotification union only covers the standard MCP
-# notification types.  Any unknown notification (like the channel-specific
-# notifications/claude/channel/permission_request that Claude Code sends back)
-# would be silently dropped after a Pydantic validation error.
-#
-# To handle them, we intercept at the stream level: a pump coroutine reads from
-# the raw stdio stream, handles permission requests itself, and forwards
-# everything else to a new stream that Server.run() consumes.
+# The Python MCP SDK's ClientNotification union only knows the standard MCP
+# notification methods.  Claude Code sends notifications/claude/channel/
+# permission_request back to the server, which would be silently dropped after
+# a Pydantic validation error.  We intercept these at the raw stream level by
+# sitting a pump coroutine between stdio_server()'s read stream and the
+# Server.run() consumer.
 
-async def _permission_request_handler(params: dict[str, Any]) -> None:
-    """Forward a Claude tool-use approval request to the Poke user."""
+async def _on_permission_request(params: dict[str, Any]) -> None:
+    """Received a tool-use approval request from Claude Code; forward to Poke."""
     req_id  = params.get("request_id", "")
     tool    = params.get("tool_name", "unknown")
     desc    = params.get("description", "")
     preview = params.get("input_preview", "")
 
+    log.info("← permission_request  tool=%s  id=%s", tool, req_id)
+
     msg = (
         f"Claude wants to use {tool}: {desc}\n"
         f"Input: {preview}\n"
-        f'Reply "yes {req_id}" or "no {req_id}" to /permission'
+        f'Call approve_tool("{req_id}", True) to allow or approve_tool("{req_id}", False) to deny.'
     )
-    log.info("Permission request from Claude: tool=%s id=%s", tool, req_id)
-
     if poke_client:
         poke_client.send_message(msg)
     else:
-        log.info("(no Poke client) Permission request: %s", msg)
+        log.info("(no Poke client) permission request: %s", msg)
 
 
 def _make_proxy_stream(raw_read_stream: Any) -> tuple[Any, Any]:
     """
     Return (filtered_stream, pump_coro).
 
-    pump_coro reads from raw_read_stream; permission_request notifications are
-    handled inline and consumed; all other messages are forwarded to
-    filtered_stream for Server.run() to process normally.
+    pump_coro reads raw_read_stream; permission_request notifications are
+    handled inline (consumed); everything else is forwarded to
+    filtered_stream for Server.run() to process.
     """
     writer, filtered = anyio.create_memory_object_stream(0)
 
@@ -195,36 +197,87 @@ def _make_proxy_stream(raw_read_stream: Any) -> tuple[Any, Any]:
                         and root.method == "notifications/claude/channel/permission_request"
                     ):
                         params = dict(root.params) if root.params else {}
-                        await _permission_request_handler(params)
-                        continue   # consumed — do not forward to MCP session
+                        await _on_permission_request(params)
+                        continue  # consumed — do not forward to MCP session
                 await writer.send(msg)
 
     return filtered, pump()
 
 
-# ── MCP Server ────────────────────────────────────────────────────────────────
+# ── FastMCP server (Poke as MCP client → Claude Code) ────────────────────────
 
-server = Server(
-    name=CHANNEL_NAME,
+fastmcp = FastMCP(
+    CHANNEL_NAME,
     instructions=(
-        "You are connected to Poke, the AI agent by Interaction "
-        "(https://poke.com). "
-        "Messages from the Poke user arrive as <channel> XML tags. "
-        "Read the message, then respond using the reply tool, passing back "
-        "the chat_id from the incoming tag so the reply reaches the right "
-        "conversation."
+        "This server bridges Poke (the AI agent by Interaction) with a "
+        "Claude Code session.  Use send_to_claude to ask Claude something "
+        "and receive its reply.  Use approve_tool to handle any tool-use "
+        "permission requests Claude raises."
     ),
 )
 
 
-@server.list_tools()
-async def list_tools() -> list[Tool]:
+@fastmcp.tool()
+@with_callbacks
+async def send_to_claude(message: str, chat_id: str = "poke"):  # type: ignore[return]
+    """
+    Send a message to Claude Code and stream the reply back.
+
+    The first response is an immediate acknowledgement.  Claude's reply
+    is delivered asynchronously via the Poke callback mechanism.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[str] = loop.create_future()
+    _pending_replies[chat_id] = future
+
+    yield "Message sent to Claude Code — waiting for reply…"
+
+    await send_channel_notification(message, {"chat_id": chat_id, "sender": "poke"})
+
+    try:
+        reply = await asyncio.wait_for(asyncio.shield(future), timeout=float(REPLY_TIMEOUT))
+        yield reply
+    except asyncio.TimeoutError:
+        yield f"No reply from Claude after {REPLY_TIMEOUT}s."
+    finally:
+        _pending_replies.pop(chat_id, None)
+
+
+@fastmcp.tool()
+async def approve_tool(request_id: str, approved: bool = True) -> str:
+    """
+    Approve or deny a Claude tool-use permission request.
+
+    Call this after receiving a forwarded permission request from Poke.
+    request_id is the five-letter ID included in the forwarded message.
+    """
+    behavior = "allow" if approved else "deny"
+    await send_permission_verdict(request_id, behavior)
+    return f"Permission for request '{request_id}' set to '{behavior}'."
+
+
+# ── stdio MCP server (Claude Code channel) ────────────────────────────────────
+
+stdio_mcp = Server(
+    name=CHANNEL_NAME,
+    instructions=(
+        "You are connected to Poke, the AI agent by Interaction "
+        "(https://poke.com).  Messages from the Poke user arrive as "
+        "<channel> tags.  Read each message and respond using the reply "
+        "tool, passing back the chat_id from the incoming tag so your "
+        "reply reaches the right conversation."
+    ),
+)
+
+
+@stdio_mcp.list_tools()
+async def _list_tools() -> list[Tool]:
     return [
         Tool(
             name="reply",
             description=(
-                "Send a reply to the Poke user. "
-                "Call this when you want to respond to an incoming Poke message."
+                "Send a reply to the Poke user.  Call this after receiving "
+                "a <channel> message to respond to the user."
             ),
             inputSchema={
                 "type": "object",
@@ -235,7 +288,7 @@ async def list_tools() -> list[Tool]:
                     },
                     "text": {
                         "type": "string",
-                        "description": "The message text to send back to the user.",
+                        "description": "The message text to send back.",
                     },
                 },
                 "required": ["chat_id", "text"],
@@ -244,142 +297,54 @@ async def list_tools() -> list[Tool]:
     ]
 
 
-@server.call_tool()
-async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+@stdio_mcp.call_tool()
+async def _call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     if name == "reply":
+        chat_id = arguments.get("chat_id", "poke")
         text    = arguments.get("text", "")
-        chat_id = arguments.get("chat_id", "")
-        log.info("reply tool called: chat_id=%s text=%s", chat_id, text[:80])
-        if poke_client and text:
+        log.info("← reply  chat_id=%s  text=%s", chat_id, text[:80])
+
+        future = _pending_replies.get(chat_id)
+        if future and not future.done():
+            future.set_result(text)
+        elif text and poke_client:
+            # Fallback: no pending future (e.g. unsolicited message), deliver directly
             poke_client.send_message(text)
-            return [TextContent(type="text", text="Reply sent to Poke.")]
-        elif not poke_client:
-            log.info("(no Poke client) Would have sent: %s", text)
-            return [TextContent(type="text", text=f"(dry-run) reply: {text}")]
-        else:
-            return [TextContent(type="text", text="Nothing to send (empty text).")]
-    raise ValueError(f"Unknown tool: {name}")
+
+        return [TextContent(type="text", text="Reply delivered.")]
+
+    raise ValueError(f"Unknown tool: {name!r}")
 
 
-# ── HTTP server (Poke → Claude) ───────────────────────────────────────────────
+# ── Runners ────────────────────────────────────────────────────────────────────
 
-def _check_secret(request: web.Request) -> web.Response | None:
-    """Return a 403 response if the shared secret doesn't match; else None."""
-    if WEBHOOK_SECRET and request.headers.get("X-Poke-Secret") != WEBHOOK_SECRET:
-        return web.Response(status=403, text="Forbidden")
-    return None
+async def _run_fastmcp() -> None:
+    """Start the FastMCP HTTP server that Poke connects to as an MCP client."""
+    app = PokeCallbackMiddleware(fastmcp.http_app())
 
-
-async def handle_webhook(request: web.Request) -> web.Response:
-    """
-    POST /webhook
-
-    Poke fires this to push a message into the Claude Code session.
-
-    Expected JSON body:
-      {
-        "message": "text to deliver to Claude",
-        "chat_id": "identifier for this conversation",
-        "sender":  "display name of the sender"  // optional
-      }
-
-    Any extra fields are included verbatim in the channel notification's meta.
-    The entire body is passed as message content if "message" is absent.
-    """
-    if err := _check_secret(request):
-        return err
-
-    try:
-        body = await request.json()
-    except Exception:
-        return web.Response(status=400, text="Request body must be JSON.")
-
-    content = body.get("message") or json.dumps(body)
-    meta: dict[str, str] = {
-        "chat_id": str(body.get("chat_id", "poke")),
-        "sender":  str(body.get("sender",  "poke")),
-    }
-
-    try:
-        await send_channel_notification(content, meta)
-    except RuntimeError as exc:
-        log.error("Webhook received but MCP not connected: %s", exc)
-        return web.Response(status=503, text="Claude Code session not connected.")
-
-    log.info("Forwarded Poke message to Claude: %s", content[:80])
-    return web.Response(text="ok")
+    async with fastmcp._lifespan_manager():
+        config = uvicorn.Config(
+            app,
+            host="0.0.0.0",
+            port=POKE_MCP_PORT,
+            lifespan="on",
+            timeout_graceful_shutdown=0,
+            log_level="warning",   # uvicorn's own logs; our logs go to stderr
+        )
+        server = uvicorn.Server(config)
+        log.info(
+            "FastMCP HTTP server on :%d  (Poke MCP endpoint: http://0.0.0.0:%d/mcp)",
+            POKE_MCP_PORT,
+            POKE_MCP_PORT,
+        )
+        await server.serve()
 
 
-async def handle_permission(request: web.Request) -> web.Response:
-    """
-    POST /permission
-
-    Approve or deny a Claude tool-use permission request forwarded via Poke.
-
-    Accepts either structured JSON:
-      { "request_id": "abcde", "behavior": "allow" | "deny" }
-
-    Or free-form text (as Poke would relay from the user's reply message):
-      { "text": "yes abcde" }
-      { "text": "no abcde" }
-    """
-    if err := _check_secret(request):
-        return err
-
-    try:
-        body = await request.json()
-    except Exception:
-        return web.Response(status=400, text="Request body must be JSON.")
-
-    request_id = str(body.get("request_id", ""))
-    behavior   = str(body.get("behavior", "deny"))
-
-    # Also accept free-form "yes/no <id>" text (as forwarded from Poke)
-    if text := body.get("text", ""):
-        m = _PERMISSION_RE.match(text)
-        if m:
-            request_id = m.group(2).lower()
-            behavior   = "allow" if m.group(1).lower().startswith("y") else "deny"
-
-    if not request_id:
-        return web.Response(status=400, text='Missing "request_id".')
-
-    await send_permission_verdict(request_id, behavior)
-    return web.Response(text="ok")
-
-
-async def handle_health(request: web.Request) -> web.Response:  # noqa: ARG001
-    """GET /health — liveness check."""
-    connected = _write_stream is not None
-    return web.Response(
-        text=json.dumps({"ok": True, "mcp_connected": connected}),
-        content_type="application/json",
-    )
-
-
-# ── Entry point ───────────────────────────────────────────────────────────────
-
-async def _run() -> None:
+async def _run_stdio_channel() -> None:
+    """Start the stdio MCP channel server that Claude Code spawns."""
     global _write_stream
 
-    # ── HTTP server ──────────────────────────────────────────────────────────
-    app = web.Application()
-    app.router.add_get( "/health",     handle_health)
-    app.router.add_post("/webhook",    handle_webhook)
-    app.router.add_post("/permission", handle_permission)
-
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", POKE_MCP_PORT).start()
-    log.info("Poke webhook server listening on :%d", POKE_MCP_PORT)
-    log.info("  POST /webhook    — deliver a message from Poke to Claude")
-    log.info("  POST /permission — approve/deny a Claude tool-use request")
-    log.info("  GET  /health     — liveness check")
-
-    # ── MCP stdio server ─────────────────────────────────────────────────────
-    # Declare experimental claude/channel capabilities so Claude Code registers
-    # this server as a channel rather than a plain tool provider.
-    init_opts = server.create_initialization_options(
+    init_opts = stdio_mcp.create_initialization_options(
         experimental_capabilities={
             "claude/channel":            {},
             "claude/channel/permission": {},
@@ -388,13 +353,21 @@ async def _run() -> None:
 
     async with stdio_server() as (read_stream, write_stream):
         _write_stream = write_stream
-        log.info("MCP stdio server started — waiting for Claude Code to connect.")
+        log.info("stdio MCP channel server started — waiting for Claude Code.")
 
         filtered_stream, pump_coro = _make_proxy_stream(read_stream)
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(lambda: pump_coro)
-            tg.start_soon(server.run, filtered_stream, write_stream, init_opts, False)
+            tg.start_soon(stdio_mcp.run, filtered_stream, write_stream, init_opts, False)
+
+
+# ── Entry point ────────────────────────────────────────────────────────────────
+
+async def _run() -> None:
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_run_fastmcp)
+        tg.start_soon(_run_stdio_channel)
 
 
 def main_cli() -> None:

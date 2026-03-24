@@ -2,52 +2,54 @@
 
 An MCP server that lets **Poke** (the AI agent by [Interaction](https://poke.com)) communicate with a running **Claude Code** session via the [Claude Code Channels](https://code.claude.com/docs/en/channels) protocol.
 
-## How it works
+Poke connects to this server as an **MCP client** over HTTP.  The server bridges the call into Claude Code as a channel event, waits for Claude's reply, and streams it back to Poke via the [`poke.mcp` callback mechanism](https://pypi.org/project/poke/).
+
+## Architecture
 
 ```
 Poke (iMessage / Telegram / SMS)
-    ↕  poke SDK  (send_message / send_webhook)
-┌──────────────────────────────────────────────┐
-│           poke-at-claude  (this server)       │
-│                                               │
-│  aiohttp HTTP          stdio MCP (channel)   │
-│  POST /webhook ──────► notifications/         │
-│  POST /permission ───►  claude/channel        │
-│                 ◄─────  reply tool            │
-└──────────────────────────────────────────────┘
-    ↕  stdio (MCP channel protocol)
+    ↕  HTTP MCP  (X-Poke-Callback-* headers)
+┌──────────────────────────────────────────────────┐
+│           poke-at-claude (this server)            │
+│                                                   │
+│  FastMCP HTTP  (port 8080)                        │
+│  • send_to_claude(message, chat_id) ────────────► │
+│  • approve_tool(request_id, approved) ──────────► │
+│                              asyncio.Future bridge│
+│  stdio MCP  (claude/channel protocol)             │
+│  • reply tool  ◄─────────────────────────────    │
+└──────────────────────────────────────────────────┘
+    ↕  stdio
 Claude Code  (v2.1.80+)
 ```
 
+### How messages flow
+
 **Poke → Claude Code**
-1. Poke fires a webhook to `POST /webhook` on this server.
-2. The server pushes a `notifications/claude/channel` notification over stdio.
-3. Claude sees a `<channel source="poke" chat_id="..." sender="...">` tag and responds.
+1. Poke calls the `send_to_claude` tool on the FastMCP HTTP endpoint.
+2. The server immediately returns `"Message sent to Claude, waiting for reply…"` as the tool result.
+3. The server pushes a `notifications/claude/channel` notification over stdio — Claude sees a `<channel source="poke" …>` tag.
+4. Claude processes it and calls `reply(chat_id, text)`.
+5. The server resolves the pending `asyncio.Future` and streams Claude's reply back to Poke via the `X-Poke-Callback-Url` mechanism.
 
-**Claude Code → Poke**
-1. Claude calls the `reply(chat_id, text)` MCP tool.
-2. The server calls `poke_client.send_message(text)`.
-
-**Permission relay** (optional — requires `claude/channel/permission` capability)
-1. When Claude wants to use a tool that requires approval, the server forwards the request to the Poke user.
-2. The user replies `"yes <id>"` or `"no <id>"` — either via `POST /permission` directly, or forwarded by Poke.
+**Permission relay** (optional)
+1. When Claude wants to use a tool that needs approval, Claude Code sends `notifications/claude/channel/permission_request`.
+2. This server intercepts it and forwards it to Poke via `send_message()`.
+3. The Poke user calls `approve_tool(request_id, True/False)` to allow or deny.
 
 ## Requirements
 
 - Python 3.10+
-- Claude Code v2.1.80+ logged in with a claude.ai account (Channels are not supported with Console/API-key auth)
+- Claude Code **v2.1.80+**, logged in with a **claude.ai** account
+  (Channels require claude.ai login — Console/API-key auth is not supported)
 - A Poke API key from [poke.com/kitchen/api-keys](https://poke.com/kitchen/api-keys)
 
 ## Installation
 
 ```bash
+git clone https://github.com/spacedouut/poke-at-claude.git
+cd poke-at-claude
 pip install -e .
-```
-
-Or without cloning:
-
-```bash
-pip install git+https://github.com/spacedouut/poke-at-claude.git
 ```
 
 ## Configuration
@@ -61,9 +63,9 @@ cp .env.example .env
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `POKE_API_KEY` | — | Poke API key (`pk_...`) |
-| `POKE_MCP_PORT` | `8080` | Port for the HTTP webhook receiver |
-| `POKE_MCP_WEBHOOK_SECRET` | — | Optional shared secret (sent as `X-Poke-Secret` header) |
+| `POKE_MCP_PORT` | `8080` | Port for the FastMCP HTTP endpoint |
 | `POKE_MCP_CHANNEL_NAME` | `poke` | MCP server name / `source` attribute on channel tags |
+| `POKE_REPLY_TIMEOUT` | `300` | Seconds to wait for Claude's reply before timing out |
 
 ## Claude Code setup
 
@@ -85,100 +87,89 @@ Add to your project's `.mcp.json`:
 }
 ```
 
-During the research preview, load the server with:
+During the research preview, start Claude Code with:
 
 ```bash
 claude --dangerously-load-development-channels
 ```
 
-## Sending messages from Poke
+## Running the server
 
-### Option A — fire a webhook trigger
+```bash
+python server.py
+# or, after pip install -e .
+poke-at-claude
+```
 
-Create a reusable Poke webhook that points at this server:
+The server starts two endpoints:
+
+- **FastMCP HTTP** on `http://0.0.0.0:8080/mcp` — Poke connects here as MCP client
+- **stdio MCP channel** — Claude Code connects here when spawning the server
+
+## Using from Poke
+
+### Configure Poke to call this server
+
+Point Poke at the FastMCP endpoint as an MCP server (`http://your-host:8080/mcp`).  Poke will discover the tools automatically.
+
+### Available tools
+
+#### `send_to_claude(message, chat_id?)`
+
+Send a message to Claude Code and receive its reply.
 
 ```python
 from poke import Poke
 
 client = Poke(api_key="pk_...")
-
-# Create once; save webhookUrl and webhookToken
+# Poke calls this tool automatically when configured as an MCP server.
+# Or trigger it via a Poke webhook action:
 webhook = client.create_webhook(
-    condition="When I want to message Claude Code",
-    action="Forward the payload to the poke-at-claude server",
+    condition="When I ask Claude to do something",
+    action="Call send_to_claude with the user's message",
 )
-
-# Fire it whenever you want to reach Claude
 client.send_webhook(
     webhook_url=webhook["webhookUrl"],
     webhook_token=webhook["webhookToken"],
-    data={
-        "message": "Hey Claude, can you summarise the last 10 commits?",
-        "chat_id": "my-session",
-        "sender":  "alice",
-    },
+    data={"message": "Summarise the last 10 commits", "chat_id": "my-session"},
 )
-```
-
-### Option B — direct HTTP POST
-
-```bash
-curl -X POST http://localhost:8080/webhook \
-  -H "Content-Type: application/json" \
-  -H "X-Poke-Secret: your-secret" \
-  -d '{"message": "Hello Claude!", "chat_id": "test", "sender": "alice"}'
 ```
 
 Claude will see:
 
 ```xml
-<channel source="poke" chat_id="test" sender="alice">
-Hello Claude!
+<channel source="poke" chat_id="my-session" sender="poke">
+Summarise the last 10 commits
 </channel>
 ```
 
-## Approving / denying tool use (permission relay)
+#### `approve_tool(request_id, approved?)`
 
-When Claude wants to run a tool that requires approval, Poke will send you a message like:
+Approve or deny a Claude tool-use permission request.
+
+When Claude wants to run a tool (e.g. `Bash`), Poke will send you a message like:
 
 ```
 Claude wants to use Bash: run 'git log --oneline -10'
 Input: {"command": "git log --oneline -10"}
-Reply "yes abcde" or "no abcde" to /permission
+Call approve_tool("abcde", True) to allow or approve_tool("abcde", False) to deny.
 ```
 
-Reply via `POST /permission`:
+Reply by calling the tool (Poke can forward your reply automatically):
 
-```bash
-# Approve
-curl -X POST http://localhost:8080/permission \
-  -H "Content-Type: application/json" \
-  -d '{"request_id": "abcde", "behavior": "allow"}'
+```python
+# Allow
+await mcp_client.call_tool("approve_tool", {"request_id": "abcde", "approved": True})
 
-# Deny — also accepts free-form text
-curl -X POST http://localhost:8080/permission \
-  -H "Content-Type: application/json" \
-  -d '{"text": "no abcde"}'
+# Deny
+await mcp_client.call_tool("approve_tool", {"request_id": "abcde", "approved": False})
 ```
 
-## Health check
+## How it works under the hood
 
-```bash
-curl http://localhost:8080/health
-# {"ok": true, "mcp_connected": true}
-```
+The Python MCP SDK's `ClientNotification` union only knows the standard MCP notification methods, so `notifications/claude/channel/permission_request` (sent by Claude Code) would be silently dropped.  This server intercepts those messages at the raw stream level via a proxy pump coroutine that sits between `stdio_server()` and `Server.run()`, handling channel-specific notifications before the SDK sees them.
 
-## Running manually
-
-```bash
-POKE_API_KEY=pk_... python server.py
-```
-
-Or via the installed script:
-
-```bash
-poke-at-claude
-```
+Outbound channel notifications use `mcp.types.Notification[dict, str]`, the generic form of the `Notification` base class, which accepts any method string — allowing the server to emit the `notifications/claude/channel` and `notifications/claude/channel/permission` messages that the channels protocol requires.
 
 ## License
 
